@@ -81,82 +81,197 @@ flowchart LR
 | `docs/` | `MULTIPLAYER_STATUS.md` (design, status, open work), `TESTING.md` (every CLI/admin command and in-game shortcut), `PC_PORT_GUIDE.md`, `KNOWN_BUGS.md`, `ACCOUNTS_DESIGN.md` (design only), `FUTURE_TODO.md`. |
 | `AGENTS.md` | Maintainer notes: build, deploy and test gotchas. |
 
-## Prerequisites & Quick Start
+## Installation & Quick Start
 
-No environment variables are required to run anything locally.
+No environment variables are required to run anything locally. Pick the client section for your
+platform below. If you want to play on the public online server (`mikumod.evanthomas.dev`), you do
+not need to host your own server—just switch the client's server mode to **ONLINE** in the in-game
+options.
 
-| Component | You need |
-| --- | --- |
-| Server | Python 3.13 (Render pins 3.13.3). No packages to install. |
-| Dashboard | Node.js + npm (Render pins Node 22.15.0). |
-| Switch client | devkitPro with devkitA64 and libnx, `DEVKITPRO` set (the Makefile includes `$(DEVKITPRO)/libnx/switch_rules`), `make`, bash, Python 3.4+. Notes record devkitA64 with GCC 15. A Switch running Atmosphère, or Ryujinx. |
-| PC client | Windows, Visual Studio with the C++ x64 tools, CMake at `C:\Program Files\CMake\bin\cmake.exe` (path hard-coded in `build.ps1`; CMake 3.20+), Ninja (on `PATH` or `%APPDATA%\Python\Python313\Scripts\ninja.exe`), Mega Mix+ with DivaModLoader. |
+---
 
-### 1. Host the server (LAN)
+### PC Client (Steam — Mega Mix+)
 
+#### Dependencies
+
+**Required to install and play:**
+
+- **OS:** Windows (64-bit).
+- **Game:** *Hatsune Miku: Project DIVA Mega Mix+* on Steam, version **1.03** (Steam build
+  `11004484`). Hook offsets are hard-coded to this build.
+- **Mod loader:** [DivaModLoader](https://github.com/blueskythlikesclouds/DivaModLoader) (v0.0.16+
+  tested).
+- *(No extra Visual C++ Redistributable is required for `MegaMixMP.dll` itself—it is linked against
+  the static `/MT` runtime.)*
+
+**Additional dependencies if building from source:**
+
+- **Visual Studio** (2022 or newer) with the **Desktop development with C++** workload (MSVC x64
+  tools with C++23 support and MASM).
+- **CMake 3.20+ (Windows native)** installed at `C:\Program Files\CMake\bin\cmake.exe`
+  (`build.ps1` calls this path directly to avoid MSYS2/devkitPro CMake).
+- **Ninja** build tool on `PATH` (or at `%APPDATA%\Python\Python313\Scripts\ninja.exe`, e.g. via
+  `pip install ninja`).
+
+#### Step-by-step installation
+
+1. **Install DivaModLoader** (skip if already installed):
+   - Download the latest release of DivaModLoader.
+   - Extract its files (`dinput8.dll`, `config.toml`, etc.) into your *Mega Mix+* install directory
+     (default: `C:\Program Files (x86)\Steam\steamapps\common\Hatsune Miku Project DIVA Mega Mix Plus`).
+   - Open DivaModLoader's `config.toml` and confirm `enabled = true`, and make sure a `mods`
+     folder exists in the game directory.
+
+2. **Get the mod files** (`MegaMixMP.dll` and `config.toml`):
+   - **From a prebuilt release:** extract the `MegaMixMP` folder from the release archive.
+   - **Or build from source:** clone this repository, open PowerShell in the repository root, and
+     run:
+     ```powershell
+     powershell -File pc-client-mod\build.ps1
+     ```
+     This builds `pc-client-mod\dist\MegaMixMP\MegaMixMP.dll` next to the included `config.toml`.
+     *(Passing `-Dev` enables reverse-engineering/debug instrumentation via `MP_DEV_TOOLS`; leave
+     it off for normal play.)*
+
+3. **Install the mod into `mods\MegaMixMP`:**
+   - **Option A — Scripted junction (recommended when building from source):**
+     ```powershell
+     powershell -File pc-client-mod\deploy.ps1
+     ```
+     This creates a directory junction from `<game>\mods\MegaMixMP` to
+     `pc-client-mod\dist\MegaMixMP`. If your game is not in the default Steam path, edit `$game` at
+     the top of `pc-client-mod\deploy.ps1` first.
+   - **Option B — Manual copy (prebuilt release or custom install path):**
+     Copy the `MegaMixMP` folder (containing `MegaMixMP.dll` and `config.toml`) into
+     `<game>\mods\MegaMixMP`.
+
+4. **Launch and verify:**
+   - Start *Mega Mix+* through Steam.
+   - On first run, the mod generates `mp_config.toml` (and `mp_log.txt`) inside
+     `<game>\mods\MegaMixMP\`.
+   - Press **F8** in-game to open the multiplayer panel (**Esc** to close).
+   - Open the **Settings** tab to set your display name and choose a server mode: **LOCAL**
+     (default; auto-discovers a LAN server) or **ONLINE** (connects to `mikumod.evanthomas.dev`).
+
+---
+
+### Switch Client (Nintendo Switch & Ryujinx)
+
+#### Dependencies
+
+**Required to install and play:**
+
+- **Game:** *Hatsune Miku: Project DIVA Mega Mix* (**EN** release), Title ID `01001CC00FA1A000`,
+  update **1.0.6** (`v393216`, main build ID `179265bd41f7781dac979e77702011241b442ba1`).
+- **On a real Nintendo Switch:**
+  - A modded Switch running **Atmosphère** custom firmware.
+  - A way to transfer files to the SD card (SD card reader, Hekate UMS, or an FTP server such as
+    `sys-ftpd-light`).
+- **On Ryujinx:**
+  - **Ryujinx** emulator with the EN 1.0.6 base game + update installed.
+
+**Additional dependencies if building from source:**
+
+- **devkitPro** with `devkitA64` (GCC 15 tested) and `libnx`, with the `DEVKITPRO` environment
+  variable set (e.g. `/opt/devkitpro`; the Makefile includes `$(DEVKITPRO)/libnx/switch_rules`).
+- `make`, `bash`, and **Python 3.4+**.
+- *(Optional, for `./exlaunch.sh deploy-ftp` only)*: the `ftputil` Python package
+  (`pip install ftputil`).
+
+#### Step-by-step installation
+
+1. **Get `subsdk9` and `main.npdm`:**
+   - **From a prebuilt release:** extract `subsdk9` and `main.npdm` from the release archive.
+   - **Or build from source:** open a bash shell with `DEVKITPRO` configured (MSYS2/devkitPro on
+     Windows, or your Linux/macOS terminal) and run:
+     ```bash
+     cd switch-client-mod
+     ./exlaunch.sh build      # -> deploy/subsdk9 + deploy/main.npdm
+     ```
+     Then run the undefined-symbol check—it **must print nothing** (any `U` entry means the game
+     will crash at boot):
+     ```bash
+     /opt/devkitpro/devkitA64/bin/aarch64-none-elf-nm -C switch-client-mod.elf \
+       | grep ' U ' \
+       | grep -E 'Config::|mp::|FontLoader::|AutoPlay::|Hints::'
+     ```
+
+2. **Copy the mod files to your Switch or Ryujinx:**
+
+   - **Option A — Real Switch (manual copy to SD card):**
+     1. Mount your Switch SD card on your PC (SD reader or Hekate UMS).
+     2. Create (if needed) `sdmc:/atmosphere/contents/01001CC00FA1A000/exefs/`.
+     3. Copy `subsdk9` and `main.npdm` into that folder.
+     4. Verify that **only** `subsdk9` and `main.npdm` are in that `exefs/` folder—a leftover
+        `subsdk8` from older mod versions will crash the game on boot.
+
+   - **Option B — Real Switch (scripted FTP or mounted SD):**
+     1. Edit `switch-client-mod/config.mk` and replace the committed defaults with your own
+        `FTP_IP` / `FTP_PORT` (for FTP) or `MOUNT_PATH` (for a mounted SD card).
+     2. Run `./exlaunch.sh deploy-ftp` (with an FTP server running on the Switch) or
+        `./exlaunch.sh deploy-sd` (uses `sudo mount`).
+
+   - **Option C — Ryujinx emulator:**
+     1. Locate your Ryujinx data folder (**File → Open Ryujinx Folder** in Ryujinx; usually
+        `%APPDATA%\Ryujinx` on Windows).
+     2. Copy `subsdk9` and `main.npdm` into
+        `<Ryujinx Data Folder>/mods/contents/01001CC00FA1A000/mods/exefs/` — or set `RYU_PATH` in
+        `switch-client-mod/config.mk` and run `./exlaunch.sh deploy-ryu`.
+     3. **Enable guest internet access:** open `<Ryujinx Data Folder>/Config.json` and set
+        `"enable_internet_access": true` (or enable **Guest Internet Access** in Ryujinx's
+        **Settings → Network**). Without this, the game has no sockets and will never connect.
+
+3. **Launch and verify:**
+   - Start *Project DIVA Mega Mix*.
+   - First boot creates `sdmc:/MikuMikuSwitchPlugin/config.toml` (in Ryujinx:
+     `<Ryujinx Data Folder>/sdcard/MikuMikuSwitchPlugin/config.toml`).
+   - Go to **Song Select** and press **ZR** once to open the multiplayer overlay.
+   - Open the **Options** screen (gear icon) to set your display name and choose **LOCAL**
+     (default; auto-discovers a LAN server) or **ONLINE** (`mikumod.evanthomas.dev`).
+
+---
+
+### Hosting a Local Server (Optional — LAN)
+
+Skip this section if you are using the online server.
+
+**Dependencies:**
+- **Python 3.13** (Render pins `3.13.3`). Standard library only—no `pip` packages required.
+- **Node.js + npm** (Render pins Node `22.15.0`) if you also want the web dashboard.
+
+**Steps:**
+
+1. *(Optional, once)* Build the web dashboard:
+   ```bash
+   cd web && npm ci && npm run build && cd ..
+   ```
+   Without `web/dist`, the server still runs, and the dashboard shows a "Web UI not built yet" page.
+2. Start the server:
+   ```bash
+   python server/mp_server.py
+   ```
+   - Opens TCP `7777` (game clients), UDP `7778` (LAN discovery), `127.0.0.1:7790` (admin CLI), and
+     HTTP `8080` (dashboard, plus `/switch` for WebSocket clients).
+   - Open the dashboard at `http://<pc-ip>:8080/`. The admin token and a `?token=` link are printed
+     at startup.
+   - **Windows Firewall:** allow inbound connections to `python.exe` on your active network profile.
+     The server prints its LAN IP addresses at startup and warns if no Allow rule is found.
+
+---
+
+### Playing Together
+
+1. If playing on LAN, start the server. Start each game and open the multiplayer overlay (**ZR** on
+   Switch, **F8** on PC).
+2. One player creates a room; the other players join using the four-letter room code (up to 8
+   players per room, cross-platform between Switch, Ryujinx, and PC).
+3. The room leader picks and starts a song in Song Select; all other games mirror the pick and
+   launch together.
+
+To test a room without a second game, add a bot:
 ```bash
-cd web && npm ci && npm run build && cd ..   # once, builds the dashboard
-python server/mp_server.py
+python server/bot.py --join CODE --behavior follower
 ```
-
-- Opens TCP `7777` (game clients), UDP `7778` (discovery), `127.0.0.1:7790` (admin CLI) and
-  HTTP `8080` (dashboard, plus `/switch` for clients over WebSocket).
-- Dashboard: `http://<pc-ip>:8080/`. The admin token and a `?token=` link are printed at startup.
-- Windows Firewall must allow inbound connections to `python.exe`. The server logs its LAN
-  addresses at startup and warns when it finds no Allow rule.
-- Without `web/dist` the server still runs; the dashboard shows a "Web UI not built yet" page.
-
-### 2. Build and install the Switch client
-
-```bash
-cd switch-client-mod
-./exlaunch.sh build      # -> deploy/subsdk9 + deploy/main.npdm
-```
-
-The build fails if any `mp::` symbol is left undefined. Maintainers also run this wider check;
-it must print nothing:
-
-```bash
-/opt/devkitpro/devkitA64/bin/aarch64-none-elf-nm -C switch-client-mod.elf | grep ' U ' | grep -E 'Config::|mp::|FontLoader::|AutoPlay::|Hints::'
-```
-
-Install, pick one:
-
-| Target | How |
-| --- | --- |
-| Switch, by hand | Copy `deploy/subsdk9` and `deploy/main.npdm` to `sdmc:/atmosphere/contents/01001CC00FA1A000/exefs/`. That folder must contain only these two files. |
-| Switch, over FTP | Set `FTP_IP` / `FTP_PORT` in `config.mk`, then `./exlaunch.sh deploy-ftp`. Needs the `ftputil` Python package and an FTP server on the console. |
-| Switch SD card, mounted | Set `MOUNT_PATH` in `config.mk`, then `./exlaunch.sh deploy-sd` (uses `sudo mount`). |
-| Ryujinx | Set `RYU_PATH` in `config.mk` to the Ryujinx data folder, then `./exlaunch.sh deploy-ryu` (copies to `<RYU_PATH>/mods/contents/01001CC00FA1A000/mods/exefs`). Set `enable_internet_access` to `true` in Ryujinx's `Config.json`, otherwise the game has no sockets. |
-
-`config.mk` is committed with one developer's `FTP_IP` and `RYU_PATH`; change them first.
-
-The first boot writes `sdmc:/MikuMikuSwitchPlugin/config.toml`. In song select, press **ZR** once
-to open the multiplayer overlay, then create a room or join one with its four-letter code. With
-the default `server_mode = "local"` the console finds a server on the same network by itself.
-
-### 3. Build and install the PC client
-
-```powershell
-powershell -File pc-client-mod\build.ps1     # -> pc-client-mod\dist\MegaMixMP\MegaMixMP.dll
-powershell -File pc-client-mod\deploy.ps1    # junction <game>\mods\MegaMixMP -> pc-client-mod\dist\MegaMixMP
-```
-
-- `deploy.ps1` hard-codes the default Steam path
-  (`C:\Program Files (x86)\Steam\steamapps\common\Hatsune Miku Project DIVA Mega Mix Plus`).
-  For another location, edit `$game` in the script, or copy the `dist\MegaMixMP` folder
-  (`MegaMixMP.dll` + `config.toml`) to `<game>\mods\MegaMixMP`.
-- `build.ps1 -Dev` adds reverse-engineering/debug tooling (`MP_DEV_TOOLS`); leave it off for normal use.
-- In game, **F8** opens the multiplayer panel and **Esc** closes it. The first run writes
-  `mp_config.toml` next to the DLL.
-
-### 4. Play
-
-1. Start the server. Start each game and open the multiplayer overlay/panel.
-2. One player creates a room; the others join with the code (up to 8 per room).
-3. The leader picks and starts a song in song select. The other games follow.
-
-To try it without a second game, add a bot: `python server/bot.py --join CODE --behavior follower`.
 
 ## Configuration, Testing & Deployment
 
