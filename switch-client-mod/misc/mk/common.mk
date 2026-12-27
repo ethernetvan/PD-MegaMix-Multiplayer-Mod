@@ -36,10 +36,14 @@ INCLUDES	:=	include
 #---------------------------------------------------------------------------------
 ARCH	:=	-march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIC -fvisibility=hidden
 
+PREFIX_WIN	:=	$(shell cygpath -m "$(TOPDIR)" 2>/dev/null)
+PREFIX_FLAGS	:=	-ffile-prefix-map=$(TOPDIR)=. $(if $(PREFIX_WIN),-ffile-prefix-map=$(PREFIX_WIN)=.,)
+
 CFLAGS	:=	-g -Wall -Werror -O3 \
 			-ffunction-sections \
 			-Wno-format-zero-length \
 			-fdata-sections \
+			$(PREFIX_FLAGS) \
 			$(ARCH) \
 			$(DEFINES)
 
