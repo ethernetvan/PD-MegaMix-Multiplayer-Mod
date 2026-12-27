@@ -3416,7 +3416,7 @@ void DrawWaiting() {
     }
     ImGui::Text("Waiting for players... %d/%d loaded",
                 s.loadedCount, s.playerCount);
-    ImGui::TextDisabled("don't unpause - the game resumes automatically");
+    ImGui::TextDisabled("the song starts when everyone has loaded");
     EndWin();
 }
 

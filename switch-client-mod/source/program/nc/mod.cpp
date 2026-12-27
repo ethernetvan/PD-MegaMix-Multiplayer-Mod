@@ -113,6 +113,7 @@ extern PVGameArcade* g_current_game;
 HOOK_DEFINE_TRAMPOLINE(TaskPvGameDestHook) {
 	static bool Callback(uint64_t a1) {
 		g_current_game = nullptr;
+		mp::lobby::OnPvGameDest();
 		state.ResetPlayState();
 		state.ui.ResetAllLayers();
 
@@ -454,6 +455,15 @@ HOOK_DEFINE_TRAMPOLINE(ParseTargetsHook) {
 	}
 };
 
+// 8. PvUpdate (0x16f840): Frame-0 start gate for MP rounds.
+HOOK_DEFINE_TRAMPOLINE(PvUpdateHook) {
+	static int Callback(PVGameData* pv, void* ctx, float dt) {
+		if (mp::lobby::PvUpdateHold(pv && pv->loaded))
+			return 0;
+		return Orig(pv, ctx, dt);
+	}
+};
+
 void InstallModHooks()
 {
 	// Patch target type check in PVGameTarget::CreateAet (0x1b48a0)
@@ -466,4 +476,5 @@ void InstallModHooks()
 	PVGameLoaderFinishUpHook::InstallAtOffset(0x19bd60);
 	PVGameArcadeResetHook::InstallAtOffset(0x1ad6f0);
 	ParseTargetsHook::InstallAtOffset(0x175f00);
+	PvUpdateHook::InstallAtOffset(0x16f840);
 }

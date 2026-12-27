@@ -452,33 +452,37 @@ static const uint64_t MASK_ALL_NO_MINUS = ~(uint64_t)nn::hid::Minus;
 /* rooms with 2+ members: Retry is impossible and pause is group-synced */
 static bool Guarded() { return s_code[0] && s_memberCount >= 2; }
 
-/* -------- loader-hold start gate (PVGameLoaderFinishUp hook) --------
- * The song waits at the very end of loading instead of being paused:
- * while s_loaderHold is set the hook answers false to the game so the
- * loader never finishes - no pause task is created and nothing can wedge.
- * `start` (or any release path below) clears the hold and the next hook
- * call lets the loader finish, so the song starts at the same moment for
- * everyone. Runs on the loader thread - keep it allocation-free. */
+/* -------- PvUpdate Frame-0 start gate (exe+0x241DF0 hook) --------
+ * Both PC and Switch hold the song at Frame 0 of PvUpdate (after loading
+ * and fade-out complete, before audio/video/script/notes start) until
+ * the server's `start`. While held, the detour returns 0 immediately. */
 static bool     s_loaderHold = false;
 static int64_t  s_loaderHoldAt = 0;
 
-bool LoaderHeld() {
-    if (!s_loaderHold) return false;
-    if (NowMs() - s_loaderHoldAt > 90000) {   /* hard bound: never wait forever */
-        s_loaderHold = false;
-        WriteLog("[MP-L] loader hold released (90s timeout)\n");
-        SendLine("{\"t\":\"dbg_warn\",\"w\":\"loader_hold_timeout\"}");
-        return false;
-    }
-    return true;
+static void ReleaseLoaderHold(const char* why) {
+    if (!s_loaderHold) return;
+    s_loaderHold = false;
+    WriteLog("[MP-L] loader hold released (%s)\n", why);
 }
 
-bool LoaderFinished() {
-    /* true = keep the game waiting in the loader. s_expectLoad is armed
-     * only by an accepted MP round launch and consumed on first engage -
-     * retries, practice loads and second loads of the same round never
-     * hold the game (a stray hold with no `start` coming = white screen). */
-    if (!s_expectLoad || !s_code[0] || !s_amPlayer ||
+bool PvUpdateHold(bool pvLoaded) {
+    std::lock_guard<std::recursive_mutex> lk(s_mtx);
+    if (s_loaderHold) {
+        if (!pvLoaded) {
+            ReleaseLoaderHold("pv unloaded");
+            return false;
+        }
+        if (NowMs() - s_loaderHoldAt > 90000) {   /* hard bound: never wait forever */
+            ReleaseLoaderHold("90s timeout");
+            SendLine("{\"t\":\"dbg_warn\",\"w\":\"loader_hold_timeout\"}");
+            return false;
+        }
+        return true;
+    }
+    /* s_expectLoad is armed only by an accepted MP round launch and consumed
+     * on first engage - retries, practice loads and second loads of the same
+     * round never hold the game. */
+    if (!s_expectLoad || !pvLoaded || !s_code[0] || !s_amPlayer ||
         (s_phase != L_LOADING && s_phase != L_LAUNCHING))
         return false;
     s_expectLoad = false;
@@ -490,18 +494,18 @@ bool LoaderFinished() {
             s_round, s_myD, s_myE);
         SendLine(m);
     }
-    if (!s_loaderHold) {
-        s_loaderHold = true;
-        s_loaderHoldAt = NowMs();
-        WriteLog("[MP-L] loader hold engaged - waiting for start\n");
-    }
+    s_loaderHold = true;
+    s_loaderHoldAt = NowMs();
+    ApplyBlocks();
+    WriteLog("[MP-L] loader hold engaged - waiting for start\n");
     return true;
 }
 
-static void ReleaseLoaderHold(const char* why) {
-    if (!s_loaderHold) return;
-    s_loaderHold = false;
-    WriteLog("[MP-L] loader hold released (%s)\n", why);
+void OnPvGameDest() {
+    std::lock_guard<std::recursive_mutex> lk(s_mtx);
+    s_expectLoad = false;
+    s_pvLoadedAt = 0;
+    ReleaseLoaderHold("pv dest");
 }
 
 static const char* MenuPageName(int p) {
@@ -562,6 +566,7 @@ static void ReleaseSyncPause(bool lobbyPaused) {
 }
 
 void ClearGroupPause() {
+    std::lock_guard<std::recursive_mutex> lk(s_mtx);
     bool was = s_groupPaused;
     s_groupPaused = false;
     ReleaseLoaderHold("emergency");
@@ -1075,7 +1080,7 @@ static void ProcessLine(const char* line) {
         if (s_committed) {
             s_committed = false;
             s_amPlayer = true;
-            s_expectLoad = true;
+            if (!s_loadedSent && !s_loaderHold) s_expectLoad = true;
             SetPhase(L_LOADING, "Loading...");
             SetBlocks(MASK_ALL_NO_MINUS, false);
         } else if (s_resultsShownAt > 0 ||
@@ -1100,7 +1105,6 @@ static void ProcessLine(const char* line) {
             if (player) {
                 s_leaderPv = pv;
                 s_localPv = pv;
-                s_expectLoad = true;
                 SetPhase(L_LAUNCHING, "Leader started - finish module "
 "selection to join");
                 s_launchStage = 0;
@@ -1108,6 +1112,7 @@ static void ProcessLine(const char* line) {
                 s_launchBlocking = false;
                 s_launchStartMs = NowMs();
                 ClearAllInput();
+                if (!s_loadedSent && !s_loaderHold) s_expectLoad = true;
                 PushBanner("Leader started the game!");
             } else {
                 SetPhase(L_SPECTATING, "Spectating this round");
@@ -1281,7 +1286,7 @@ static void ApplyBlocks() {
         int32_t fd = -1, fe = 0;
         SetBlocks(ForcedDiff(&fd, &fe) ? MASK_FOLLOWER_SD : MASK_FOLLOWER, true);
     }
-    else if (s_phase == L_LOADING ||
+    else if (s_phase == L_LOADING || s_loaderHold ||
              (s_phase == L_LAUNCHING && s_launchBlocking))
         SetBlocks(MASK_ALL_NO_MINUS, false);
     else if (s_resultsShownAt > 0 && s_autoReturn)
@@ -2227,12 +2232,15 @@ void OnPvGameFrame(diva::PVGameData* pv) {
         }
     }
 
-    if (!pv->loaded) s_pvLoadedAt = 0;
+    if (!pv->loaded) {
+        s_pvLoadedAt = 0;
+        ReleaseLoaderHold("pv unloaded");
+    }
     if (s_phase == L_LOADING || s_phase == L_LAUNCHING) {
         if (pv->loaded && s_pvLoadedAt == 0) s_pvLoadedAt = now;
-        /* the PVGameLoaderFinishUp hook sends `loaded` when the loader
-         * first completes (and holds the song there until `start`). This
-         * fallback only fires if the hook never ran. */
+        /* the PvUpdate hook sends `loaded` when Frame 0 first runs (and
+         * holds the song there until `start`). This fallback only fires
+         * if the hook never ran. */
         if (pv->loaded && !s_loadedSent && now - s_pvLoadedAt > 6000) {
             s_loadedSent = true;
             char m[96];
@@ -2240,9 +2248,8 @@ void OnPvGameFrame(diva::PVGameData* pv) {
                 "{\"t\":\"loaded\",\"round\":%d,\"diff\":%d,\"ed\":%d}",
                 s_round, s_myD, s_myE);
             SendLine(m);
-            WriteLog("[MP-L] loaded sent via fallback (loader hook idle)\n");
+            WriteLog("[MP-L] loaded sent via fallback (pv-update gate idle)\n");
         }
-        if (!pv->loaded) ReleaseLoaderHold("pv unloaded");
     }
 
     /* retry watch (guarded rooms): armed by OnStageResult(false); a song

@@ -202,6 +202,7 @@ HOOK(bool, __fastcall, TaskPvGameCtrl, addr::TaskPvGameCtrl, uint64_t a1) {
 }
 HOOK(bool, __fastcall, TaskPvGameDest, addr::TaskPvGameDest, uint64_t a1) {
     g_current_game = nullptr;
+    mp::lobby::OnPvGameDest();
     AutoPlay::OnGameEnd();
     return originalTaskPvGameDest(a1);
 }

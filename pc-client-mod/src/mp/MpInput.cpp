@@ -954,21 +954,14 @@ void SetBackgroundPause(bool gameDefault) {
     if (gameDefault) s_bgPauseOrig = -1;
 }
 
-/* MP start gate: the song is held at its first frame until the server's
- * `start`. PVGameLoaderFinishUp (exe+0x262730) tells us the load is done
- * (-> `loaded`); while mp::lobby::LoaderHeld() the pv update is skipped, so
- * clock, audio and notes don't start but the scene keeps rendering.
+/* MP start gate: the song is held at Frame 0 of PvUpdate (after loading
+ * and fade-out complete, before audio/video/script/notes start) until the
+ * server's `start`. While mp::lobby::PvUpdateHold() returns true, the
+ * pv update is skipped (returning 0).
  * exe+0x241DF0 is `int PvUpdate(pv*, float dt, ctx*)`; its caller
  * (exe+0x2684C9) ends the song when it returns nonzero, so the detour
  * returns the original's value, and 0 while holding. */
-static SafetyHookInline s_loaderHook;
 static SafetyHookInline s_pvUpdateHook;
-
-static bool __fastcall LoaderFinishUpDetour(void* a1) {
-    bool done = s_loaderHook.call<bool>(a1);
-    if (done) mp::lobby::LoaderFinished();
-    return done;
-}
 
 /* dbg sprtest: a translucent red rect over the clear gauge drawn through
  * the game's own sprite queue at priority g_sprTestPrio (720p coords) */
@@ -991,7 +984,8 @@ void SprTestDraw() {
 
 static int __fastcall PvUpdateDetour(void* a1, float a2, void* a3) {
     static int s_updHeld = 0;
-    if (mp::lobby::LoaderHeld()) {
+    auto* pv = (diva::PVGameData*)a1;
+    if (mp::lobby::PvUpdateHold(pv && pv->loaded)) {
         if (!(++s_updHeld % 120))
             WriteLog("[MP] pv-update held x%d\n", s_updHeld);
         return 0;
@@ -1002,12 +996,9 @@ static int __fastcall PvUpdateDetour(void* a1, float a2, void* a3) {
 
 void InstallLoaderHook() {
     uintptr_t base = (uintptr_t)GetModuleHandleW(nullptr);
-    s_loaderHook = safetyhook::create_inline((void*)(base + 0x262730),
-                                             (void*)&LoaderFinishUpDetour);
     s_pvUpdateHook = safetyhook::create_inline((void*)(base + 0x241DF0),
                                                (void*)&PvUpdateDetour);
-    WriteLog("[MP] loader hook %s @%p / pv-update hook %s @%p\n",
-             s_loaderHook ? "installed" : "FAILED", (void*)(base + 0x262730),
+    WriteLog("[MP] pv-update hook %s @%p\n",
              s_pvUpdateHook ? "installed" : "FAILED", (void*)(base + 0x241DF0));
 }
 

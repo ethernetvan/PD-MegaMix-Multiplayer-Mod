@@ -32,6 +32,7 @@ enum LPhase {
 
 static std::recursive_mutex s_mtx;
 static LPhase   s_phase = L_NONE;
+static bool     s_expectLoad = false;   /* a launched round's load is due */
 static char     s_myCid[24] = "";
 static char     s_myName[40] = "";
 static char     s_code[8] = "";
@@ -122,13 +123,9 @@ static int64_t s_launchStartMs = 0;
 static int   s_launchStage = 0;
 static int   s_launchTries = 0;
 static int64_t s_launchStageAt = 0;
-static bool  s_apActive = false;
-static int64_t s_apT0 = 0, s_apLastTap = 0;
+static int64_t s_pvLoadedAt = 0;   /* first frame pv->loaded was seen */
 static bool  s_loadedSent = false;
 static bool  s_startSeen = false;
-static bool  s_resumePending = false;
-static int   s_resumeTries = 0;
-static int64_t s_resumeLastMs = 0;
 static bool  s_standingsComplete = false;
 static bool  s_backInSelSent = false;
 static int64_t s_resultInitAt = 0;
@@ -392,6 +389,10 @@ static void SetPhase(LPhase p, const char* status) {
     if (p != s_phase)
         WriteLog("[MP-L] phase %d -> %d\n", (int)s_phase, (int)p);
     s_phase = p;
+    /* a round load is only expected while in the loading phases - leaving
+     * them (spectate, drop, select, results, teardown) disarms the gate */
+    if (p != L_LOADING && p != L_LAUNCHING)
+        s_expectLoad = false;
     strncpy(s_statusLine, status, sizeof(s_statusLine) - 1);
     s_statusLine[sizeof(s_statusLine) - 1] = 0;
 }
@@ -451,6 +452,65 @@ static const uint64_t MASK_ALL_NO_MINUS = ~(uint64_t)nn::hid::Minus;
 /* rooms with 2+ members: Retry is impossible and pause is group-synced */
 static bool Guarded() { return s_code[0] && s_memberCount >= 2; }
 
+/* -------- PvUpdate Frame-0 start gate (0x16f840 hook) --------
+ * Both Switch and PC hold the song at Frame 0 of PvUpdate (after loading
+ * and fade-out complete, before audio/video/script/notes start) until
+ * the server's `start`. While held, the hook returns 0 immediately. */
+static bool     s_loaderHold = false;
+static int64_t  s_loaderHoldAt = 0;
+
+static void ReleaseLoaderHold(const char* why) {
+    if (!s_loaderHold) return;
+    s_loaderHold = false;
+    WriteLog("[MP-L] loader hold released (%s)\n", why);
+}
+
+bool PvUpdateHold(bool pvLoaded) {
+    std::lock_guard<std::recursive_mutex> lk(s_mtx);
+    if (s_loaderHold) {
+        if (!pvLoaded) {
+            ReleaseLoaderHold("pv unloaded");
+            return false;
+        }
+        if (NowMs() - s_loaderHoldAt > 90000) {
+            ReleaseLoaderHold("90s timeout");
+            SendLine("{\"t\":\"dbg_warn\",\"w\":\"loader_hold_timeout\"}");
+            return false;
+        }
+        return true;
+    }
+    if (!s_expectLoad || !pvLoaded || !s_code[0] || !s_amPlayer ||
+        (s_phase != L_LOADING && s_phase != L_LAUNCHING))
+        return false;
+    s_expectLoad = false;
+    if (!s_loadedSent) {
+        s_loadedSent = true;
+        char m[96];
+        snprintf(m, sizeof(m),
+            "{\"t\":\"loaded\",\"round\":%d,\"diff\":%d,\"ed\":%d}",
+            s_round, s_myD, s_myE);
+        SendLine(m);
+    }
+    s_loaderHold = true;
+    s_loaderHoldAt = NowMs();
+    ApplyBlocks();
+    WriteLog("[MP-L] loader hold engaged - waiting for start\n");
+    return true;
+}
+
+void ClearGroupPause() {
+    std::lock_guard<std::recursive_mutex> lk(s_mtx);
+    s_groupPaused = false;
+    ReleaseLoaderHold("emergency");
+}
+
+void OnPvGameDest() {
+    std::lock_guard<std::recursive_mutex> lk(s_mtx);
+    s_expectLoad = false;
+    s_pvLoadedAt = 0;
+    ReleaseLoaderHold("pv dest");
+}
+
 static const char* MenuPageName(int p) {
     switch (p) {
     case mp::menu::P_RES_SCORE:  return "res_score";
@@ -503,11 +563,13 @@ static void ResetLobbyState() {
     s_folFail = 0; s_folGaveUp = false; s_folTD = -1; s_folTE = -1;
     s_committed = false; s_amPlayer = false;
     s_loadedSent = false; s_startSeen = false;
-    s_apActive = false; s_statePending = false;
+    s_statePending = false;
     s_launchStage = 0; s_jumpVerify = 0;
     s_jumpFailedDiff = false;
     s_launchBlocking = false; s_amLeader = false;
-    s_resumePending = false;
+    ReleaseLoaderHold("room state reset");
+    s_expectLoad = false;
+    s_pvLoadedAt = 0;
     s_standingsComplete = false; s_backInSelSent = false;
     s_resultInitAt = 0;
     s_resultsShownAt = 0;
@@ -810,9 +872,17 @@ static void ProcessLine(const char* line) {
         }
     }
     if (strcmp(t, "lobby") == 0) {
+        char prevCode[sizeof(s_code)];
+        memcpy(prevCode, s_code, sizeof(prevCode));
+        bool activeRound = s_round > 0 && !s_roundOver;
         HandleLobby(line, tok, ntok);
         s_expectLobby = false;
         s_joinState = JOIN_IDLE;
+        if (activeRound && strcmp(prevCode, s_code) == 0 &&
+            s_round == 0 && strcmp(s_serverPhase, "SELECT") == 0) {
+            ReleaseLoaderHold("round ended");
+            s_expectLoad = false;
+        }
         if (s_phase == L_NONE || s_phase == L_DROPPED) {
             ReportAutoPlay(AutoPlay::g_enabled);
             ReportScene();
@@ -937,8 +1007,10 @@ static void ProcessLine(const char* line) {
     if (strcmp(t, "launch") == 0) {
         int32_t rd = 0, i = mpjson::Find(line, tok, ntok, "round"), v;
         if (i >= 0 && mpjson::ToInt(line, tok[i], &v)) rd = v;
-        if (s_launchHandledRound == rd) return;
+        if (!s_code[0] || rd <= s_launchHandledRound || rd <= 0) return;
         s_launchHandledRound = rd;
+        s_startSeen = false;
+        s_loadedSent = false;
         s_round = rd;
         s_roundOver = false;
         {   int nf = mpjson::Find(line, tok, ntok, "no_fail");
@@ -951,7 +1023,9 @@ static void ProcessLine(const char* line) {
         if (s_resultsShownAt == 0)
             s_standingCount = 0;   /* don't show last round's standings */
         if (s_committed) {
+            s_committed = false;
             s_amPlayer = true;
+            if (!s_loadedSent && !s_loaderHold) s_expectLoad = true;
             SetPhase(L_LOADING, "Loading...");
             SetBlocks(MASK_ALL_NO_MINUS, false);
         } else if (s_resultsShownAt > 0 ||
@@ -983,6 +1057,7 @@ static void ProcessLine(const char* line) {
                 s_launchBlocking = false;
                 s_launchStartMs = NowMs();
                 ClearAllInput();
+                if (!s_loadedSent && !s_loaderHold) s_expectLoad = true;
                 PushBanner("Leader started the game!");
             } else {
                 SetPhase(L_SPECTATING, "Spectating this round");
@@ -1018,9 +1093,8 @@ static void ProcessLine(const char* line) {
         int di = mpjson::Find(line, tok, ntok, "dropped");
         if (di >= 0 && tok[di].type == JSMN_ARRAY)
             dropped = CidInArray(line, tok, ntok, di, s_myCid);
-        s_resumePending = true;
-        s_resumeTries = 0;
-        s_resumeLastMs = 0;
+        ReleaseLoaderHold("start");   /* gate opens: song starts now */
+        s_expectLoad = false;
         s_playedRound = rd;
         s_lastSentScore = -1;
         s_statePending = true;
@@ -1094,6 +1168,8 @@ static void ProcessLine(const char* line) {
     s_folLeaderPv = -1; s_folTarget = -1; s_folMissing = false;
     s_folFail = 0; s_folGaveUp = false; s_folTD = -1; s_folTE = -1;
         s_committed = false; s_startSeen = false; s_loadedSent = false;
+        ReleaseLoaderHold("round ended");
+        s_expectLoad = false;
         s_jumpFailedDiff = false; s_standingsComplete = false;
         s_backInSelSent = false; s_resultInitAt = 0;
         s_unavailFor[0] = 0;
@@ -1173,7 +1249,7 @@ static void ApplyBlocks() {
         int32_t fd = -1, fe = 0;
         SetBlocks(ForcedDiff(&fd, &fe) ? MASK_FOLLOWER_SD : MASK_FOLLOWER, true);
     }
-    else if (s_phase == L_LOADING ||
+    else if (s_phase == L_LOADING || s_loaderHold ||
              (s_phase == L_LAUNCHING && s_launchBlocking))
         SetBlocks(MASK_ALL_NO_MINUS, false);
     else if (s_resultsShownAt > 0 && s_autoReturn)
@@ -1845,6 +1921,7 @@ void OnPvSelFrame(const void* sel) {
         snprintf(m, sizeof(m),
             "{\"t\":\"start_req\",\"pv\":%d,\"name\":\"%s\"}", pv, esc);
         SendLine(m);
+        s_expectLoad = true;
         SetPhase(L_LOADING, "Loading...");
         SetBlocks(MASK_ALL_NO_MINUS, false);
     }
@@ -2039,10 +2116,10 @@ void OnPvGameFrame(PVGameData* pv) {
     }
 
     /* group pause reconciler: force the local pause to match the group.
-     * forced Plus resumes from any menu item (probe P2). Off while the
-     * start-resume is pending, while quitting, and during retry recovery */
+     * forced Plus resumes from any menu item (probe P2). Off while
+     * quitting and during retry recovery */
     if (s_phase == L_PLAYING && Guarded() && pv->loaded && s_startSeen &&
-        !s_resumePending && !s_quitting && s_retryRecStage == 0) {
+        !s_quitting && s_retryRecStage == 0) {
         bool mismatch = (pv->paused != 0) != s_groupPaused;
         if (!mismatch || s_groupPaused != s_recTarget) s_recTaps = 0;
         s_recTarget = s_groupPaused;
@@ -2073,59 +2150,23 @@ void OnPvGameFrame(PVGameData* pv) {
         }
     }
 
-    if (s_phase == L_LOADING || s_phase == L_LAUNCHING) {
-        if (pv->loaded && !s_apActive && !s_loadedSent) {
-            s_apActive = true;
-            s_apT0 = now;
-            s_apLastTap = 0;
-        }
-        if (s_apActive) {
-            if (pv->paused) {
-                s_apActive = false;
-                s_loadedSent = true;
-                char m[96];
-                snprintf(m, sizeof(m),
-                    "{\"t\":\"loaded\",\"round\":%d,\"diff\":%d,\"ed\":%d}",
-                    s_round, s_myD, s_myE);
-                SendLine(m);
-            } else if (now - s_apT0 > 3000) {
-                s_apActive = false;
-                s_loadedSent = true;
-                char m[96];
-                snprintf(m, sizeof(m),
-                    "{\"t\":\"loaded\",\"round\":%d,\"diff\":%d,\"ed\":%d}",
-                    s_round, s_myD, s_myE);
-                SendLine(m);
-            } else if (now - s_apLastTap >= 150) {
-                input::Tap(nn::hid::Plus, 50, 100, true);
-                s_apLastTap = now;
-            }
-        }
+    if (!pv->loaded) {
+        s_pvLoadedAt = 0;
+        ReleaseLoaderHold("pv unloaded");
     }
-
-    /* resume after start (or resume-if-paused when dropped) */
-    if (s_resumePending && !s_apActive) {
-        if (!pv->paused) {
+    if (s_phase == L_LOADING || s_phase == L_LAUNCHING) {
+        if (pv->loaded && s_pvLoadedAt == 0) s_pvLoadedAt = now;
+        /* the PvUpdate hook sends `loaded` when Frame 0 first runs (and
+         * holds the song there until `start`). This fallback only fires
+         * if the hook never ran. */
+        if (pv->loaded && !s_loadedSent && now - s_pvLoadedAt > 6000) {
+            s_loadedSent = true;
             char m[96];
             snprintf(m, sizeof(m),
-                "{\"t\":\"dbg_resume\",\"ok\":true,\"tries\":%d}",
-                s_resumeTries);
+                "{\"t\":\"loaded\",\"round\":%d,\"diff\":%d,\"ed\":%d}",
+                s_round, s_myD, s_myE);
             SendLine(m);
-            WriteLog("[MP-L] resume ok after %d tries\n", s_resumeTries);
-            s_resumePending = false;
-        } else if (now - s_resumeLastMs >= 300) {
-            s_resumeLastMs = now;
-            if (++s_resumeTries > 5) {
-                char m[96];
-                snprintf(m, sizeof(m),
-                    "{\"t\":\"dbg_resume\",\"ok\":false,\"tries\":%d}",
-                    s_resumeTries - 1);
-                SendLine(m);
-                WriteLog("[MP-L] resume FAILED\n");
-                s_resumePending = false;
-            } else {
-                input::Tap(nn::hid::Plus, 50, 100, true);
-            }
+            WriteLog("[MP-L] loaded sent via fallback (pv-update gate idle)\n");
         }
     }
 

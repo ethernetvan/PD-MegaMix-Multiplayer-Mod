@@ -23,6 +23,7 @@ void OnPvSelInit();
 void OnPvSelDest();
 void OnPvSelFrame(const void* sel);
 void OnPvGameFrame(PVGameData* pv);
+void OnPvGameDest();
 void OnStageResult(bool init);
 
 /* UI visibility helpers + draws (ImGui thread = same as Pump thread). */
@@ -62,6 +63,15 @@ void CmdLobbyLeave();
 /* room owner: ask the server for the room's web key (Snapshot.webKey), the
  * password that gives a browser this room's host controls on the dashboard */
 void CmdWebKey();
+
+/* Emergency exit path: drop the group-pause state and release any held
+ * start gate so the game can never stay frozen after ResetAll. */
+void ClearGroupPause();
+/* Start gate (PvUpdate hook, 0x16f840): call at the start of PvUpdate.
+ * Returns true while the song must wait at Frame 0 for the server's `start`
+ * (the detour returns 0 without calling original PvUpdate). On first entry
+ * with pvLoaded, sends `loaded` and engages the hold. */
+bool PvUpdateHold(bool pvLoaded);
 /* the console switches servers: tell the old one, leave the room locally */
 void LeaveForServerSwitch();
 void CmdSetName(const char* name);

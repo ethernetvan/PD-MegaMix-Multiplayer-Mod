@@ -1,4 +1,5 @@
 #include "MpInput.hpp"
+#include "MpLobby.hpp"
 #include "MpMenu.hpp"
 #include <nn.hpp>
 #include <mutex>
@@ -159,11 +160,14 @@ void NavClear() {
 }
 
 void ResetAll() {
-    std::lock_guard<std::mutex> lk(s_mtx);
-    s_blocked = 0;
-    s_zeroSticks = false;
-    s_tapCount = 0;
-    s_spam.active = false;
+    {
+        std::lock_guard<std::mutex> lk(s_mtx);
+        s_blocked = 0;
+        s_zeroSticks = false;
+        s_tapCount = 0;
+        s_spam.active = false;
+    }
+    mp::lobby::ClearGroupPause();
 }
 
 /* src: 0=Handheld hook, 1=FullKey hook, 2=JoyDual hook, 3=merged path
